@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+A rewrite against the current ingest API. v0.1.x could not deliver events (every event
+was rejected with 422) and are retracted.
+
+### Changed (breaking)
+- Events use `MeterName` and `Properties map[string]string` (was `MeterToken`,
+  `Quantity`, `Metadata`). `IdempotencyKey` is now required.
+- `Track` returns only `error`; delivery outcomes go to `Config.OnError`.
+  `TrackImmediate` is removed: use `Track` + `Flush`.
+- `Config.APIUrl` is replaced by `BaseURL` (the API origin, `https://` required; also
+  read from `FLUXRATE_API_BASE_URL`). There is no built-in default URL.
+- `EnableBatching`, `EnableRetry`, `AllowedCustomers` and `Debug` are removed: batching
+  and retries are always on, and `Logger` replaces `Debug`.
+- Requires Go 1.22.
+
+### Fixed
+- Events are sent to `/api/v1/sdk/track/bulk` in batches of up to 50, instead of one
+  concurrent request per event.
+- The queue is bounded (`MaxQueueSize`, drop-oldest, reported) instead of growing
+  without limit during an outage.
+- Only network errors, 408, 429 and 5xx are retried, with jitter and `Retry-After`;
+  4xx errors are reported immediately instead of retried ten times.
+- Failures are reported through `OnError` instead of being swallowed.
+- `Shutdown` is idempotent (a second call panicked), honors its context, and `Track`
+  after `Shutdown` returns `ErrClosed`.
+- Timestamps are sent in UTC with microseconds; a non-UTC `time.Time` was rejected.
+- The API's error message reaches the caller (it showed "Unknown error").
+- Redirects are not followed, so the API key cannot leak to another host.
+- Debug logging no longer prints event bodies.
+
+### Added
+- `Flush(ctx)`, `Stats()`, `User-Agent: fluxrate-go/<version>`, `FLUXRATE_API_KEY`.
+
 ## [0.1.1] - 2024-12-30 (Experimental Release)
 
 ### Fixed
