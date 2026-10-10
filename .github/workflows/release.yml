@@ -1,0 +1,57 @@
+name: Release
+
+# Push a tag `vX.Y.Z` matching `billing.Version` and a CHANGELOG entry. Go modules are
+# served from the tag itself, so this job's purpose is to refuse a bad tag and to publish
+# a GitHub Release with a source archive, its SBOM, and signed build provenance that
+# customers can verify (`gh attestation verify <file> -R Fluxratehq/fluxrate-golang-sdk`).
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write     # create the GitHub Release
+      id-token: write     # sign provenance (Sigstore, keyless)
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+
+      - name: tag matches billing.Version and the CHANGELOG
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          code=$(sed -nE 's/^const Version = "(.*)"$/\1/p' billing/sdk.go)
+          [ "$tag" = "$code" ] || { echo "tag v$tag != billing.Version $code"; exit 1; }
+          grep -q "^## \[$tag\] - [0-9]" CHANGELOG.md || { echo "CHANGELOG has no dated entry for $tag"; exit 1; }
+
+      - run: go vet ./... && go test -race -count=1 ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+
+      - name: source archive
+        run: git archive --format=zip --prefix="fluxrate-golang-sdk-${GITHUB_REF_NAME}/" -o "fluxrate-golang-sdk-${GITHUB_REF_NAME}.zip" "$GITHUB_REF_NAME"
+      - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+          upload-artifact: false
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: fluxrate-golang-sdk-${{ github.ref_name }}.zip
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=$(awk -v v="${GITHUB_REF_NAME#v}" '$0 ~ "^## \\[" v "\\]"{f=1;next} /^## \[/{f=0} f' CHANGELOG.md)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes" \
+            "fluxrate-golang-sdk-${GITHUB_REF_NAME}.zip" sbom.cdx.json
