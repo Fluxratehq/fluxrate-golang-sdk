@@ -67,9 +67,9 @@ Create **one** SDK per process and share it; it is safe for concurrent use.
 |---|---|---|
 | `MeterName` | yes | The meter's SDK identifier from the dashboard (max 512 characters). |
 | `CustomerExternalID` | yes | Your customer ID, as registered in Fluxrate. |
-| `IdempotencyKey` | yes | Max 255 characters. Never generated for you: use your own event or request ID, so retrying your code reuses it. |
+| `IdempotencyKey` | yes | Max 255 characters. Never generated for you: use your own event or request ID, so retrying your code reuses it. Fluxrate remembers a key for 48 hours after first use: an event sent again with the same key within that time is counted once. After that, the same key counts as a new event. |
 | `Properties` | for value meters | `map[string]string`, max 10 fields, values max 1024 characters. The meter's value property (e.g. `"quantity": "3.5"`) and any filter properties. |
-| `Timestamp` | no | When the usage happened. Zero means "now". Any zone; sent as UTC. |
+| `Timestamp` | no | When the usage happened. Zero means "now". Any zone; sent as UTC. **When you retry an event, send its original `Timestamp` and the same `IdempotencyKey`.** Left zero, each retry is stamped with the time of that call. Within 48 hours the key still stops it being counted twice, but a retry with its original time is refused once that time is more than 12 hours old, so it can never be billed twice. |
 | `Source` | no | Free-form label (max 512 characters). |
 
 ## Configuration
