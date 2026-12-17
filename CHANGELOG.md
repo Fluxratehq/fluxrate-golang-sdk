@@ -38,6 +38,17 @@ was rejected with 422) and are retracted.
 
 ### Added
 - `Flush(ctx)`, `Stats()`, `User-Agent: fluxrate-go/<version>`, `FLUXRATE_API_KEY`.
+- `EventRejectedError.Code`: why the API refused an event, as a stable code. The codes are
+  exported as `CodeEventTooOld`, `CodeEventTimestampInFuture`, `CodeNotFound` and
+  `CodeValidationError`. `Code` is empty when the API sends none, so older APIs still work.
+- `Config.LateWindow` (default 12h, must match the API's window): an event that waited in
+  the queue until its `Timestamp` was older than this is reported to `OnError` as
+  `CodeEventTooOld`, with `Index` -1, and is not sent, since the API would refuse it.
+- Refused events are logged (when a `Logger` is set) as one warning per response, with the
+  count and the codes, never the events' contents.
+- README: the codes and what to do about each, late events, and how to retry an event
+  yourself (original `Timestamp`, same key, 48-hour keys, 12-hour window, deleted
+  customers).
 
 ## [0.1.1] - 2024-12-30 (Experimental Release)
 

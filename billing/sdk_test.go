@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -120,6 +121,12 @@ func (n *noSleep) sleep(ctx context.Context, d time.Duration) error {
 
 func newTestSDK(t *testing.T, api *fakeAPI, rec *recorder, mutate func(*Config)) (*SDK, *noSleep) {
 	t.Helper()
+	return newTestSDKAt(t, api, rec, mutate, time.Now)
+}
+
+// newTestSDKAt is newTestSDK with the SDK's clock replaced by now.
+func newTestSDKAt(t *testing.T, api *fakeAPI, rec *recorder, mutate func(*Config), now func() time.Time) (*SDK, *noSleep) {
+	t.Helper()
 	cfg := Config{
 		APIKey:            "sk_live_test_secret",
 		BaseURL:           api.server.URL,
@@ -133,7 +140,7 @@ func newTestSDK(t *testing.T, api *fakeAPI, rec *recorder, mutate func(*Config))
 		mutate(&cfg)
 	}
 	ns := &noSleep{}
-	sdk, err := newSDK(cfg, ns.sleep)
+	sdk, err := newSDK(cfg, ns.sleep, now)
 	if err != nil {
 		t.Fatalf("newSDK: %v", err)
 	}
@@ -692,15 +699,16 @@ func TestConfigValidation(t *testing.T) {
 	t.Setenv("FLUXRATE_API_KEY", "")
 	t.Setenv("FLUXRATE_API_BASE_URL", "")
 	for name, cfg := range map[string]Config{
-		"no key":         {BaseURL: "https://api.example"},
-		"no base url":    {APIKey: "k"},
-		"plain http":     {APIKey: "k", BaseURL: "http://api.example"},
-		"bad scheme":     {APIKey: "k", BaseURL: "ftp://api.example"},
-		"relative":       {APIKey: "k", BaseURL: "api.example"},
-		"credentials":    {APIKey: "k", BaseURL: "https://u:p@api.example"},
-		"query":          {APIKey: "k", BaseURL: "https://api.example?x=1"},
-		"batch too big":  {APIKey: "k", BaseURL: "https://api.example", BatchSize: 51},
-		"batch negative": {APIKey: "k", BaseURL: "https://api.example", BatchSize: -1},
+		"no key":               {BaseURL: "https://api.example"},
+		"no base url":          {APIKey: "k"},
+		"plain http":           {APIKey: "k", BaseURL: "http://api.example"},
+		"bad scheme":           {APIKey: "k", BaseURL: "ftp://api.example"},
+		"relative":             {APIKey: "k", BaseURL: "api.example"},
+		"credentials":          {APIKey: "k", BaseURL: "https://u:p@api.example"},
+		"query":                {APIKey: "k", BaseURL: "https://api.example?x=1"},
+		"batch too big":        {APIKey: "k", BaseURL: "https://api.example", BatchSize: 51},
+		"batch negative":       {APIKey: "k", BaseURL: "https://api.example", BatchSize: -1},
+		"late window negative": {APIKey: "k", BaseURL: "https://api.example", LateWindow: -time.Hour},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if sdk, err := NewSDK(cfg); err == nil {
@@ -758,4 +766,237 @@ func BenchmarkTrack(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = sdk.Track(context.Background(), e)
 	}
+}
+
+func TestRejectedEventCarriesTheAPIsCode(t *testing.T) {
+	api := newFakeAPI(t)
+	api.respond = func(int, []wireEvent) (int, string, http.Header) {
+		return 200, `{"data":{"accepted":0,"rejected":1,"errors":[{"index":0,"code":"EVENT_TOO_OLD",` +
+			`"error":"timestamp is 13 hour(s) in the past","details":{"max_past_seconds":43200,` +
+			`"oldest_accepted_timestamp":"2026-12-16T00:00:00Z"},"record":{}}]}}`, nil
+	}
+	rec := &recorder{}
+	sdk, _ := newTestSDK(t, api, rec, nil)
+	mustTrack(t, sdk, event(1))
+	mustFlush(t, sdk)
+
+	f := rec.all()
+	var rej *EventRejectedError
+	if len(f) != 1 || !errors.As(f[0].err, &rej) {
+		t.Fatalf("failures = %+v", f)
+	}
+	if rej.Code != "EVENT_TOO_OLD" || rej.Index != 0 {
+		t.Errorf("EventRejectedError = %+v, want Code EVENT_TOO_OLD at index 0", rej)
+	}
+}
+
+func TestRejectedEventsAreNeverRetriedWhateverTheirCode(t *testing.T) {
+	codes := []string{CodeEventTooOld, CodeEventTimestampInFuture, CodeNotFound, CodeValidationError,
+		"A_CODE_ADDED_LATER", ""}
+	for _, code := range codes {
+		t.Run("code="+code, func(t *testing.T) {
+			api := newFakeAPI(t)
+			api.respond = func(int, []wireEvent) (int, string, http.Header) {
+				codeField := ""
+				if code != "" { // an older API sends no code at all
+					codeField = fmt.Sprintf(`"code":%q,`, code)
+				}
+				return 200, `{"data":{"accepted":1,"rejected":1,"errors":[{"index":1,` + codeField +
+					`"error":"refused"}]}}`, nil
+			}
+			rec := &recorder{}
+			sdk, _ := newTestSDK(t, api, rec, nil)
+			mustTrack(t, sdk, event(1))
+			mustTrack(t, sdk, event(2))
+			mustFlush(t, sdk)
+			mustFlush(t, sdk) // a second flush must not resend it either
+
+			if api.calls() != 1 {
+				t.Errorf("calls = %d, want 1: a refused event is never sent again", api.calls())
+			}
+			f := rec.all()
+			var rej *EventRejectedError
+			if len(f) != 1 || !errors.As(f[0].err, &rej) || f[0].exhausted ||
+				len(f[0].events) != 1 || f[0].events[0].IdempotencyKey != "key-2" {
+				t.Fatalf("failures = %+v", f)
+			}
+			if rej.Code != code || rej.Index != 1 || rej.Message != "refused" {
+				t.Errorf("EventRejectedError = %+v, want Code %q", rej, code)
+			}
+			if s := sdk.Stats(); s.Delivered != 1 || s.Rejected != 1 || s.Queued != 0 {
+				t.Errorf("stats = %+v", s)
+			}
+		})
+	}
+}
+
+func TestEventRejectedErrorMessageNamesTheCode(t *testing.T) {
+	withCode := (&EventRejectedError{Code: CodeNotFound, Message: "meter not found"}).Error()
+	if withCode != "billing: event rejected (NOT_FOUND): meter not found" {
+		t.Errorf("Error() = %q", withCode)
+	}
+	if got := (&EventRejectedError{Message: "meter not found"}).Error(); got != "billing: event rejected: meter not found" {
+		t.Errorf("Error() without a code = %q", got)
+	}
+}
+
+// clock is a settable time source for the late-window tests.
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func newClock() *clock {
+	return &clock{now: time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)}
+}
+
+// assertOnlyTooOldLocally checks that nothing was sent and the one event was reported as
+// EVENT_TOO_OLD by the SDK itself.
+func assertOnlyTooOldLocally(t *testing.T, api *fakeAPI, rec *recorder) {
+	t.Helper()
+	var rej *EventRejectedError
+	if api.calls() != 0 || len(rec.all()) != 1 || !errors.As(rec.all()[0].err, &rej) ||
+		rej.Code != CodeEventTooOld || rej.Index != -1 {
+		t.Fatalf("calls=%d failures=%+v", api.calls(), rec.all())
+	}
+}
+
+const lateWindow = 12 * time.Hour // the API's window (backend ticket 18)
+
+func eventAt(i int, ts time.Time) TrackEventParams {
+	e := event(i)
+	e.Timestamp = ts
+	return e
+}
+
+func sentKeys(api *fakeAPI) string {
+	var keys []string
+	for _, e := range api.allEvents() {
+		keys = append(keys, e.IdempotencyKey)
+	}
+	return strings.Join(keys, ",")
+}
+
+func TestEventThatAgesPastTheLateWindowWhileQueuedIsReportedAndNotSent(t *testing.T) {
+	api := newFakeAPI(t)
+	rec := &recorder{}
+	clk := newClock()
+	start := clk.Now()
+	sdk, _ := newTestSDKAt(t, api, rec, nil, clk.Now)
+	mustTrack(t, sdk, eventAt(1, start))                  // 12h0m1s old when sent: refused locally
+	mustTrack(t, sdk, eventAt(2, start.Add(time.Second))) // exactly 12h old when sent: the API accepts it
+	mustTrack(t, sdk, eventAt(3, start.Add(time.Hour)))   // 11h old when sent
+
+	clk.advance(lateWindow + time.Second) // an outage held the queue this long
+	mustFlush(t, sdk)
+
+	if got := sentKeys(api); got != "key-2,key-3" {
+		t.Errorf("sent %q, want key-2,key-3: an event past the window is never sent", got)
+	}
+	f := rec.all()
+	var rej *EventRejectedError
+	if len(f) != 1 || !errors.As(f[0].err, &rej) || f[0].exhausted ||
+		len(f[0].events) != 1 || f[0].events[0].IdempotencyKey != "key-1" {
+		t.Fatalf("failures = %+v", f)
+	}
+	if rej.Code != CodeEventTooOld || rej.Index != -1 {
+		t.Errorf("EventRejectedError = %+v, want Code EVENT_TOO_OLD, Index -1", rej)
+	}
+	if s := sdk.Stats(); s.Rejected != 1 || s.Delivered != 2 || s.Failed != 0 {
+		t.Errorf("stats = %+v", s)
+	}
+}
+
+func TestEventAlreadyTooOldWhenTrackedIsLeftToTheAPI(t *testing.T) {
+	// Track does not judge the window: the API does, by its own clock, and says so with
+	// a code. Only the SDK's own holding makes it refuse an event itself.
+	api := newFakeAPI(t)
+	rec := &recorder{}
+	clk := newClock()
+	sdk, _ := newTestSDKAt(t, api, rec, nil, clk.Now)
+	mustTrack(t, sdk, eventAt(1, clk.Now().Add(-13*time.Hour)))
+	mustFlush(t, sdk)
+
+	if got := sentKeys(api); got != "key-1" {
+		t.Errorf("sent %q, want key-1", got)
+	}
+	if len(rec.all()) != 0 {
+		t.Errorf("failures = %+v; the API decides", rec.all())
+	}
+}
+
+func TestLateWindowIsConfigurable(t *testing.T) {
+	api := newFakeAPI(t)
+	rec := &recorder{}
+	clk := newClock()
+	sdk, _ := newTestSDKAt(t, api, rec, func(c *Config) { c.LateWindow = time.Hour }, clk.Now)
+	mustTrack(t, sdk, eventAt(1, clk.Now()))
+	clk.advance(time.Hour + time.Second)
+	mustFlush(t, sdk)
+
+	assertOnlyTooOldLocally(t, api, rec)
+}
+
+func TestEventPastTheLateWindowAtShutdownIsReportedAsTooOld(t *testing.T) {
+	api := newFakeAPI(t)
+	rec := &recorder{}
+	clk := newClock()
+	sdk, _ := newTestSDKAt(t, api, rec, nil, clk.Now)
+	mustTrack(t, sdk, eventAt(1, clk.Now()))
+	clk.advance(lateWindow + time.Second)
+	if err := sdk.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	assertOnlyTooOldLocally(t, api, rec)
+}
+
+func TestRejectionsAreLoggedByCodeWithoutEventContents(t *testing.T) {
+	api := newFakeAPI(t)
+	api.respond = func(int, []wireEvent) (int, string, http.Header) {
+		return 200, `{"data":{"accepted":0,"rejected":2,"errors":[` +
+			`{"index":0,"code":"NOT_FOUND","error":"customer cust_1 not found"},` +
+			`{"index":1,"code":"NOT_FOUND","error":"customer cust_1 not found"}]}}`, nil
+	}
+	var logs strings.Builder
+	var logMu sync.Mutex
+	sdk, _ := newTestSDK(t, api, nil, func(c *Config) {
+		c.Logger = slog.New(slog.NewTextHandler(lockedWriter{&logMu, &logs}, nil))
+	})
+	mustTrack(t, sdk, event(1))
+	mustTrack(t, sdk, event(2))
+	mustFlush(t, sdk)
+
+	logMu.Lock()
+	out := logs.String()
+	logMu.Unlock()
+	if !strings.Contains(out, "events=2") || !strings.Contains(out, `codes="NOT_FOUND=2"`) {
+		t.Errorf("log = %q, want the count and the code", out)
+	}
+	if strings.Contains(out, "cust_1") || strings.Contains(out, "key-1") {
+		t.Errorf("log = %q leaks event contents", out)
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

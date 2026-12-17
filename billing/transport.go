@@ -30,6 +30,7 @@ type bulkResult struct {
 
 type bulkEventError struct {
 	Index int    `json:"index"`
+	Code  string `json:"code"`
 	Error string `json:"error"`
 }
 

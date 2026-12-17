@@ -47,14 +47,44 @@ func (e *APIError) Retryable() bool {
 	return e.StatusCode == 408 || e.StatusCode == 429 || e.StatusCode >= 500
 }
 
-// EventRejectedError is reported through OnError for one event the API refused inside
-// an otherwise successful batch (for example an unknown meter). It is never retried.
+// Codes the API gives a refused event, in EventRejectedError.Code. Match on the code,
+// never on the message. The API may add codes, so handle an unknown one as well.
+const (
+	// CodeEventTooOld means the event's Timestamp is older than the late window (12
+	// hours). Nothing can deliver it now.
+	CodeEventTooOld = "EVENT_TOO_OLD"
+	// CodeEventTimestampInFuture means the Timestamp is more than 5 minutes ahead of the
+	// API's clock. Usually the sending machine's clock is wrong.
+	CodeEventTimestampInFuture = "EVENT_TIMESTAMP_IN_FUTURE"
+	// CodeNotFound means there is no meter with that MeterName, or no customer with that
+	// CustomerExternalID, or the customer was deleted.
+	CodeNotFound = "NOT_FOUND"
+	// CodeValidationError means any other invalid event, for example a property the meter
+	// cannot read.
+	CodeValidationError = "VALIDATION_ERROR"
+)
+
+// EventRejectedError is reported through OnError for one event that was refused while
+// the rest of its batch was accepted (for example an unknown meter). It is never
+// retried: sending the same event again gets the same answer.
+//
+//	var rejected *billing.EventRejectedError
+//	if errors.As(err, &rejected) && rejected.Code == billing.CodeEventTooOld {
+//		// usage older than the late window: it will not be billed
+//	}
 type EventRejectedError struct {
-	// Index is the event's position in the batch that was sent.
-	Index   int
+	// Index is the event's position in the batch that was sent, or -1 when the SDK
+	// refused the event without sending it (see Config.LateWindow).
+	Index int
+	// Code says why, one of the Code constants (or a code added later). It is empty
+	// when the API sent none.
+	Code    string
 	Message string
 }
 
 func (e *EventRejectedError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("billing: event rejected (%s): %s", e.Code, e.Message)
+	}
 	return fmt.Sprintf("billing: event rejected: %s", e.Message)
 }

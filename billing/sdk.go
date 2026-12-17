@@ -20,6 +20,21 @@
 //	})
 //
 // Create one SDK per process and share it; it is safe for concurrent use.
+//
+// An event the API refuses on its own reaches OnError as an *EventRejectedError whose
+// Code says why. It is never retried:
+//
+//	OnError: func(err error, events []billing.TrackEventParams, retriesExhausted bool) {
+//		var rejected *billing.EventRejectedError
+//		switch {
+//		case errors.As(err, &rejected) && rejected.Code == billing.CodeEventTooOld:
+//			// older than the 12-hour late window: this usage will not be billed
+//		case errors.As(err, &rejected) && rejected.Code == billing.CodeNotFound:
+//			// unknown meter, or unknown or deleted customer
+//		case retriesExhausted:
+//			// the API stayed unavailable: safe to send again later, unchanged
+//		}
+//	},
 package billing
 
 import (
@@ -46,6 +61,7 @@ const (
 	defaultMaxRetries       = 5
 	defaultMaxRetryDuration = 60 * time.Second
 	defaultRequestTimeout   = 10 * time.Second
+	defaultLateWindow       = 12 * time.Hour
 )
 
 // OnErrorFunc receives every event the SDK could not deliver: err says why, and
@@ -80,6 +96,15 @@ type Config struct {
 	MaxRetryDuration time.Duration
 	// RequestTimeout bounds each HTTP attempt. Default 10s. Ignored with HTTPClient.
 	RequestTimeout time.Duration
+	// LateWindow is how old an event's Timestamp may be when the API receives it: older
+	// events are refused with CodeEventTooOld. An event that was inside the window when
+	// tracked, but waited in the queue until it fell outside (behind an outage, say), is
+	// reported to OnError as an *EventRejectedError with that code and Index -1, and is not
+	// sent. The SDK judges this by this machine's clock, so keep it synced (NTP). An event
+	// already outside the window when tracked is sent: the API decides, by its own clock.
+	// Default 12h. It must match the API's window: change it only if Fluxrate tells
+	// you yours differs.
+	LateWindow time.Duration
 	// HTTPClient replaces the default client. The default never follows redirects, so
 	// the API key is never forwarded to another host; a custom client should do the same.
 	HTTPClient *http.Client
@@ -96,7 +121,7 @@ type Config struct {
 type Stats struct {
 	Enqueued  int64 // accepted by Track
 	Delivered int64 // accepted by the API
-	Rejected  int64 // refused by the API per event (EventRejectedError)
+	Rejected  int64 // refused per event, by the API or for the late window (EventRejectedError)
 	Failed    int64 // whole-batch failures reported to OnError
 	Dropped   int64 // displaced by ErrQueueOverflow
 	Retries   int64 // HTTP retry attempts
@@ -110,8 +135,10 @@ type SDK struct {
 	ownTransport *http.Transport // nil when the caller supplied HTTPClient
 	logger       *slog.Logger
 
+	now func() time.Time
+
 	mu     sync.Mutex
-	queue  []TrackEventParams
+	queue  []queuedEvent
 	closed bool
 
 	wake     chan struct{}
@@ -126,12 +153,20 @@ type SDK struct {
 	enqueued, delivered, rejected, failed, dropped, retries atomic.Int64
 }
 
-// NewSDK validates cfg and starts the delivery goroutine. Call Shutdown before exit.
-func NewSDK(cfg Config) (*SDK, error) {
-	return newSDK(cfg, sleepCtx)
+// queuedEvent is an event waiting to be sent.
+type queuedEvent struct {
+	event TrackEventParams
+	// inWindow is true when the event was inside the late window as Track accepted it,
+	// so only the SDK's own holding can push it out.
+	inWindow bool
 }
 
-func newSDK(cfg Config, sleep func(context.Context, time.Duration) error) (*SDK, error) {
+// NewSDK validates cfg and starts the delivery goroutine. Call Shutdown before exit.
+func NewSDK(cfg Config) (*SDK, error) {
+	return newSDK(cfg, sleepCtx, time.Now)
+}
+
+func newSDK(cfg Config, sleep func(context.Context, time.Duration) error, now func() time.Time) (*SDK, error) {
 	if cfg.APIKey == "" {
 		cfg.APIKey = os.Getenv("FLUXRATE_API_KEY")
 	}
@@ -170,6 +205,12 @@ func newSDK(cfg Config, sleep func(context.Context, time.Duration) error) (*SDK,
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = defaultRequestTimeout
 	}
+	switch {
+	case cfg.LateWindow == 0:
+		cfg.LateWindow = defaultLateWindow
+	case cfg.LateWindow < 0:
+		return nil, errors.New("billing: LateWindow must be positive")
+	}
 	client := cfg.HTTPClient
 	var ownTransport *http.Transport
 	if client == nil {
@@ -192,6 +233,7 @@ func newSDK(cfg Config, sleep func(context.Context, time.Duration) error) (*SDK,
 	s := &SDK{
 		cfg:          cfg,
 		logger:       logger,
+		now:          now,
 		ownTransport: ownTransport,
 		wake:         make(chan struct{}, 1),
 		flushReq:     make(chan chan struct{}),
@@ -242,10 +284,12 @@ func endpointURL(base string, allowHTTP bool) (string, error) {
 // an invalid event and ErrClosed after Shutdown; otherwise nil, without waiting for the
 // network. ctx is accepted for symmetry and future use; Track never blocks on it.
 func (s *SDK) Track(_ context.Context, event TrackEventParams) error {
-	prepared, err := prepare(event, time.Now())
+	now := s.now()
+	prepared, err := prepare(event, now)
 	if err != nil {
 		return err
 	}
+	queued := queuedEvent{prepared, !s.tooOld(prepared, now)}
 
 	s.mu.Lock()
 	if s.closed {
@@ -254,12 +298,12 @@ func (s *SDK) Track(_ context.Context, event TrackEventParams) error {
 	}
 	var displaced *TrackEventParams
 	if len(s.queue) >= s.cfg.MaxQueueSize {
-		oldest := s.queue[0]
+		oldest := s.queue[0].event
 		displaced = &oldest
-		s.queue[0] = TrackEventParams{}
+		s.queue[0] = queuedEvent{}
 		s.queue = s.queue[1:]
 	}
-	s.queue = append(s.queue, prepared)
+	s.queue = append(s.queue, queued)
 	full := len(s.queue) >= s.cfg.BatchSize
 	s.mu.Unlock()
 
@@ -369,13 +413,49 @@ func (s *SDK) sendBatches(fullOnly bool) {
 			s.mu.Unlock()
 			return
 		}
-		batch := make([]TrackEventParams, n)
-		copy(batch, s.queue)
+		taken := make([]queuedEvent, n)
+		copy(taken, s.queue)
 		clear(s.queue[:n])
 		s.queue = s.queue[n:]
 		s.mu.Unlock()
-		s.deliver(batch)
+		if batch := s.dropExpired(taken); len(batch) > 0 {
+			s.deliver(batch)
+		}
 	}
+}
+
+// tooOld reports whether the API would refuse e as older than the late window at now.
+// An event exactly LateWindow old is still accepted.
+func (s *SDK) tooOld(e TrackEventParams, now time.Time) bool {
+	return now.Sub(e.Timestamp) > s.cfg.LateWindow
+}
+
+// dropExpired reports, and leaves out, the events the queue held until they fell outside
+// the late window: the API would refuse them, so sending them could only fail. It
+// returns the events still worth sending.
+func (s *SDK) dropExpired(taken []queuedEvent) []TrackEventParams {
+	now := s.now()
+	batch := make([]TrackEventParams, 0, len(taken))
+	expired := 0
+	for _, q := range taken {
+		if !q.inWindow || !s.tooOld(q.event, now) {
+			batch = append(batch, q.event)
+			continue
+		}
+		expired++
+		s.rejected.Add(1)
+		s.report(&EventRejectedError{
+			Index: -1,
+			Code:  CodeEventTooOld,
+			Message: fmt.Sprintf("held for delivery until it was %s old, past the late window of %s; "+
+				"not sent, as the API would refuse it",
+				now.Sub(q.event.Timestamp).Truncate(time.Second), s.cfg.LateWindow),
+		}, []TrackEventParams{q.event}, false)
+	}
+	if expired > 0 {
+		s.logger.Warn("billing: events held past the late window; not sent", "events", expired, "code", CodeEventTooOld)
+	}
+	return batch
 }
 
 func (s *SDK) deliver(batch []TrackEventParams) {
@@ -395,14 +475,38 @@ func (s *SDK) deliver(batch []TrackEventParams) {
 		return
 	}
 	s.delivered.Add(int64(res.Accepted))
+	if len(res.Errors) > 0 {
+		s.logger.Warn("billing: events rejected by the API", "events", len(res.Errors), "codes", rejectedCodes(res.Errors))
+	}
 	for _, e := range res.Errors {
 		s.rejected.Add(1)
 		var events []TrackEventParams
 		if e.Index >= 0 && e.Index < len(batch) {
 			events = batch[e.Index : e.Index+1]
 		}
-		s.report(&EventRejectedError{Index: e.Index, Message: e.Error}, events, false)
+		s.report(&EventRejectedError{Index: e.Index, Code: e.Code, Message: e.Error}, events, false)
 	}
+}
+
+// rejectedCodes counts the refused events of one response by code, e.g. "EVENT_TOO_OLD=2".
+func rejectedCodes(errs []bulkEventError) string {
+	counts := map[string]int{}
+	var order []string
+	for _, e := range errs {
+		code := e.Code
+		if code == "" {
+			code = "none"
+		}
+		if counts[code] == 0 {
+			order = append(order, code)
+		}
+		counts[code]++
+	}
+	parts := make([]string, len(order))
+	for i, code := range order {
+		parts[i] = fmt.Sprintf("%s=%d", code, counts[code])
+	}
+	return strings.Join(parts, ",")
 }
 
 func (s *SDK) report(err error, events []TrackEventParams, exhausted bool) {
