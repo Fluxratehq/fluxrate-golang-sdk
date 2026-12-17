@@ -27,7 +27,10 @@ was rejected with 422) and are retracted.
 - The queue is bounded (`MaxQueueSize`, drop-oldest, reported) instead of growing
   without limit during an outage.
 - Only network errors, 408, 429 and 5xx are retried, with jitter and `Retry-After`;
-  4xx errors are reported immediately instead of retried ten times.
+  4xx errors are reported immediately instead of retried ten times. The one 4xx that is
+  retried is a 409 with code `LOCK_TIMEOUT` (`CodeLockTimeout`): the API sends it when
+  the request waited on a lock past its limit, nothing was saved, and the same events go
+  through a moment later.
 - Failures are reported through `OnError` instead of being swallowed.
 - `Shutdown` is idempotent (a second call panicked), honors its context, and `Track`
   after `Shutdown` returns `ErrClosed`.

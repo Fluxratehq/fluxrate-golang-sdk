@@ -4,8 +4,8 @@ Track usage for [Fluxrate](https://fluxrate.co) usage-based billing from Go serv
 
 - `Track` validates and queues; it never blocks on the network.
 - One background goroutine sends batches of up to 50 events to the bulk ingest API.
-- Transient failures (network, 408, 429, 5xx) are retried with jittered exponential
-  backoff, honoring `Retry-After`. Client errors are never retried.
+- Transient failures (network, 408, 409 `LOCK_TIMEOUT`, 429, 5xx) are retried with
+  jittered exponential backoff, honoring `Retry-After`. Client errors are never retried.
 - Memory is bounded (`MaxQueueSize`), and nothing is dropped silently: every event that
   is not delivered is passed to your `OnError` callback, with a code saying why when the
   API refused it.
@@ -95,8 +95,8 @@ Create **one** SDK per process and share it; it is safe for concurrent use.
 
 | Error | Meaning | `retriesExhausted` |
 |---|---|---|
-| `*billing.APIError` (4xx) | The request is wrong (bad key, missing scope). Not retried. | `false` |
-| `*billing.APIError` (408/429/5xx) or a network error | Still failing after the retry budget. Safe to resend later with the same keys. | `true` |
+| `*billing.APIError` (any other 4xx) | The request is wrong (bad key, missing scope). Not retried. | `false` |
+| `*billing.APIError` (408, 429, 5xx, or 409 with `Code` `billing.CodeLockTimeout`: another write held the data for a moment and nothing was saved) or a network error | Still failing after the retry budget. Safe to resend later with the same keys. | `true` |
 | `*billing.EventRejectedError` | This one event was refused, and `Code` says why (see below); the rest of the batch was accepted. Never retried. | `false` |
 | `billing.ErrQueueOverflow` | The queue was full; this oldest event was displaced. | `false` |
 | `billing.ErrClosed` | `Shutdown`'s deadline passed before this event was sent. | `false` |
@@ -124,7 +124,7 @@ OnError: func(err error, events []billing.TrackEventParams, retriesExhausted boo
             log.Printf("event refused: %v", rejected)
         }
     case retriesExhausted:
-        // 408/429/5xx/network outlasted the retry budget: safe to send again later,
+        // 408/409 LOCK_TIMEOUT/429/5xx/network outlasted the retry budget: safe to send again later,
         // with the same Timestamp and IdempotencyKey.
     default:
         log.Printf("%d event(s) not delivered: %v", len(events), err)

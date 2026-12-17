@@ -42,9 +42,18 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("billing: API returned %d: %s", e.StatusCode, e.Message)
 }
 
-// Retryable reports whether the same request may succeed later (408, 429 and 5xx).
+// CodeLockTimeout is the APIError.Code of a 409 sent when the request waited on a lock past
+// its limit, for example while a maintenance job attaches a month of usage storage. Nothing
+// was saved, and the same request goes through once the lock is released, so it is retried.
+const CodeLockTimeout = "LOCK_TIMEOUT"
+
+// Retryable reports whether the same request may succeed later (408, 409 LOCK_TIMEOUT, 429
+// and 5xx).
 func (e *APIError) Retryable() bool {
-	return e.StatusCode == 408 || e.StatusCode == 429 || e.StatusCode >= 500
+	return e.StatusCode == 408 ||
+		(e.StatusCode == 409 && e.Code == CodeLockTimeout) ||
+		e.StatusCode == 429 ||
+		e.StatusCode >= 500
 }
 
 // Codes the API gives a refused event, in EventRejectedError.Code. Match on the code,

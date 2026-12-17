@@ -45,9 +45,10 @@ type transport struct {
 	sleep func(ctx context.Context, d time.Duration) error
 }
 
-// send delivers one batch, retrying 408/429/5xx and network failures with jittered
-// exponential backoff (or the server's Retry-After) until it succeeds, a non-retryable
-// error occurs, or the retry budget is spent. exhausted is true only in the last case.
+// send delivers one batch, retrying 408, 409 LOCK_TIMEOUT, 429, 5xx and network failures
+// with jittered exponential backoff (or the server's Retry-After) until it succeeds, a
+// non-retryable error occurs, or the retry budget is spent. exhausted is true only in the
+// last case.
 func (t *transport) send(ctx context.Context, events []TrackEventParams) (res bulkResult, exhausted bool, err error) {
 	body, err := json.Marshal(struct {
 		Events []wireEvent `json:"events"`

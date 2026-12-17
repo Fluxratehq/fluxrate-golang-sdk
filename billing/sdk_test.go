@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -334,6 +335,52 @@ func TestTransientFailuresAreRetriedThenSucceed(t *testing.T) {
 	}
 }
 
+// The API answers 409 LOCK_TIMEOUT when the request waited on a lock past its limit, for
+// example while a maintenance job attaches a month of usage storage. Nothing was saved, and
+// the same events go through a moment later.
+func TestLockTimeoutIsRetriedWithTheSameEvents(t *testing.T) {
+	api := newFakeAPI(t)
+	var sent [][]wireEvent
+	api.respond = func(call int, ev []wireEvent) (int, string, http.Header) {
+		sent = append(sent, ev)
+		if call == 0 {
+			return 409, `{"error":{"code":"LOCK_TIMEOUT","message":"Try again.","details":null}}`, nil
+		}
+		return 200, accepted(len(ev)), nil
+	}
+	rec := &recorder{}
+	sdk, ns := newTestSDK(t, api, rec, nil)
+	mustTrack(t, sdk, event(1))
+	mustFlush(t, sdk)
+
+	if api.calls() != 2 || len(rec.all()) != 0 || len(ns.delays) != 1 {
+		t.Fatalf("calls=%d failures=%v delays=%v", api.calls(), rec.all(), ns.delays)
+	}
+	if !reflect.DeepEqual(sent[0], sent[1]) {
+		t.Errorf("the retry sent %+v, want the same events %+v", sent[1], sent[0])
+	}
+}
+
+func TestPersistentLockTimeoutIsReportedAsExhausted(t *testing.T) {
+	api := newFakeAPI(t)
+	api.respond = func(int, []wireEvent) (int, string, http.Header) {
+		return 409, `{"error":{"code":"LOCK_TIMEOUT","message":"Try again."}}`, nil
+	}
+	rec := &recorder{}
+	sdk, _ := newTestSDK(t, api, rec, func(c *Config) { c.MaxRetries = 2 })
+	mustTrack(t, sdk, event(1))
+	mustFlush(t, sdk)
+
+	f := rec.all()
+	var apiErr *APIError
+	if api.calls() != 3 || len(f) != 1 || !f[0].exhausted || !errors.As(f[0].err, &apiErr) {
+		t.Fatalf("calls=%d failures=%+v", api.calls(), f)
+	}
+	if apiErr.StatusCode != 409 || apiErr.Code != CodeLockTimeout || !apiErr.Retryable() {
+		t.Errorf("APIError = %+v, want a retryable 409 LOCK_TIMEOUT", apiErr)
+	}
+}
+
 func TestRateLimitHonorsRetryAfter(t *testing.T) {
 	api := newFakeAPI(t)
 	api.respond = func(call int, ev []wireEvent) (int, string, http.Header) {
@@ -352,7 +399,7 @@ func TestRateLimitHonorsRetryAfter(t *testing.T) {
 }
 
 func TestClientErrorsAreReportedAndNeverRetried(t *testing.T) {
-	for _, status := range []int{400, 401, 403, 404, 422} {
+	for _, status := range []int{400, 401, 403, 404, 409, 422} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			api := newFakeAPI(t)
 			api.respond = func(int, []wireEvent) (int, string, http.Header) {
