@@ -19,7 +19,7 @@ Track usage for [Fluxrate](https://fluxrate.co) usage-based billing from Go serv
 |---|---|
 | **Minimum Go** | **1.22** (the `go` line in `go.mod`). Go 1.21 switches to a 1.22+ toolchain automatically; Go 1.20 and older cannot build it |
 | Recommended | A [supported Go release](https://go.dev/doc/devel/release#policy) (currently 1.26 or 1.27), patched to its latest point release |
-| Tested in CI | 1.22 on Linux; the current stable release on Linux, macOS and Windows |
+| Tested in CI | 1.22 and the two supported releases on Linux; the newest also on macOS and Windows |
 
 The minimum is what compiles. The recommendation is about security: the SDK makes its HTTP
 calls with the standard library's `net/http`, so its fixes ship in Go point releases, and only
@@ -198,6 +198,10 @@ same answer.
 
 Semantic versioning. Releases before 1.0 may change the API in a minor version; see
 [CHANGELOG.md](CHANGELOG.md). v0.1.x are retracted: they predate the current API.
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 
