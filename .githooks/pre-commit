@@ -1,0 +1,3 @@
+#!/bin/sh
+# Turned on once in each clone: git config core.hooksPath .githooks
+exec .github/guards.sh staged

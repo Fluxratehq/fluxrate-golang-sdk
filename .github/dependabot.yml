@@ -8,6 +8,7 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    labels: [] # the default ones would start CI a second time
     groups:
       actions:
         patterns: ["*"]
@@ -17,3 +18,4 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    labels: [] # the default ones would start CI a second time

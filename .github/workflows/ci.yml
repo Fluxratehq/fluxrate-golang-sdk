@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # The label agent-config-reviewed has to start a run: a re-run still sees the old labels.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   schedule:
     - cron: "17 6 * * 1" # weekly: new vulnerabilities appear without code changes
 
@@ -62,19 +64,27 @@ jobs:
           go-version: stable
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
-  secrets:
+  guards:
+    name: secrets, workflows, agent files
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # gitleaks reads every commit of the pull request, or all history on main
           persist-credentials: false
-      - name: gitleaks (full history)
-        run: >
-          docker run --rm -v "$PWD:/repo"
-          ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
-          git /repo --redact --verbose
+      # The guards, the same in every Fluxrate repository: .github/guards.sh.
+      - name: No secrets in the commits
+        if: ${{ !cancelled() }}
+        run: .github/guards.sh secrets
+      - name: Workflows are valid and safe
+        if: ${{ !cancelled() }}
+        run: .github/guards.sh workflows
+      - name: Files that run by themselves were reviewed (label agent-config-reviewed)
+        if: ${{ !cancelled() }}
+        env:
+          REVIEWED: ${{ contains(github.event.pull_request.labels.*.name, 'agent-config-reviewed') }}
+        run: .github/guards.sh reviewed
 
   codeql:
     runs-on: ubuntu-latest
@@ -91,16 +101,3 @@ jobs:
           languages: go
           build-mode: autobuild
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-
-  pinned-actions:
-    name: actions pinned to commit SHAs
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: every `uses:` is a 40-character SHA
-        run: |
-          bad=$(grep -rhE '^[[:space:]]*(- )?uses:' .github/workflows | grep -vE '@[0-9a-f]{40}([[:space:]]|$)' || true)
-          if [ -n "$bad" ]; then echo "Unpinned actions:"; echo "$bad"; exit 1; fi
