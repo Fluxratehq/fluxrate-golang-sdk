@@ -327,6 +327,33 @@ def main():
                 got, inner = job.result()
                 expect(command, got, want, inner.get("permissionDecisionReason", inner.get("crash", "")))
 
+        # No line that names Claude as an author, in a commit or on GitHub
+        trailer = "Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>"
+        footer = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+        write(os.path.join(root, "signed.md"), "Summary\n\n%s\n" % footer)
+        write(os.path.join(root, "clean.md"), "Summary\n")
+        for want, command in (
+            ("deny", "git commit -m 'fix(a): b' -m '%s'" % trailer),
+            ("deny", "git add a && git commit -q -m \"$(cat <<'EOF'\nfix(a): b\n\n%s\nEOF\n)\"" % trailer.lower()),
+            ("deny", "git -C sub commit -F - <<'EOF'\nfix(a): b\n\n%s\nEOF" % trailer),
+            ("deny", "git commit --amend -m 'fix(a): b\n\nClaude-Session: https://claude.ai/code/session_1'"),
+            ("deny", "git commit -F signed.md"),
+            ("deny", "gh pr create --title x --body '%s'" % footer),
+            ("deny", "gh pr create --title x --body-file signed.md"),
+            ("deny", "gh pr edit 3 --body-file=signed.md"),
+            ("deny", "gh pr comment 3 --body 'Generated with Claude Code'"),
+            ("deny", "gh api repos/a/b/pulls -f title=x -F body=@signed.md"),
+            ("allow", "gh pr create --title x --body-file clean.md"),
+            ("allow", "git commit -m 'chore(claude): share the Claude Code hooks'"),
+            ("allow", "git commit -m 'fix(a): b' -m 'Co-Authored-By: Asha <asha@example.com>'"),
+            ("allow", "git log --grep='%s'" % trailer),
+            ("allow", "gh pr list --search 'Generated with Claude Code'"),
+        ):
+            got, inner = decision("Bash", {"command": command})
+            expect(command, got, want, str(inner))
+            if want == "deny":
+                expect("says what to do: " + command, "without it" in inner.get("permissionDecisionReason", ""), True)
+
         # Other tools
         for want, tool, tool_input in (
             ("deny", "Read", {"file_path": root + "/.env"}),

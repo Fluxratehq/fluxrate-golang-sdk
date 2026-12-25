@@ -13,6 +13,7 @@ subfolder.
 | When | Script | Effect |
 | --- | --- | --- |
 | Before every tool call | `security_guard.py` | **Blocks** reading or changing `.env` files, keys and credential stores, printing secrets, and deleting home, system or repo folders. **Asks you** before `rm -r`, database resets, `docker compose down -v`, force-push, `git reset --hard`, `--no-verify`, new packages, scripts from the internet, `sudo`, and changes to these hooks. |
+| Before a commit or a `gh` command that writes | `security_guard.py` | **Blocks** a text that names Claude as an author (`Co-Authored-By: Claude`, "Generated with Claude Code", a session link) and asks Claude to write it again without that line. `attribution` in `settings.json` already tells Claude Code not to add one. |
 | After every tool call | `security_guard.py` | Replaces secret values from nearby `.env` files, and well-known token formats, with `[REDACTED:NAME]` before Claude sees the output. |
 | When you send a prompt | `security_guard.py` | Stops the prompt if it contains a live secret. |
 | After an edit | `quality_check.py` | Formats, lints and type-checks the changed files, and gives Claude any errors to fix. The commands are in `quality.json`. |

@@ -5,6 +5,7 @@
 # tests/test_ci_guards.py covers it, and copy it to the others.
 #
 #   guards.sh staged      git hook: no secrets in what is about to be committed
+#   guards.sh message F   git hook: no line in the commit message F that names Claude as an author
 #   guards.sh secrets     CI: no secrets in the pull request's commits (elsewhere: in all history)
 #   guards.sh workflows   CI: actionlint and zizmor, when a pull request changes .github/
 #   guards.sh reviewed    CI: files that run by themselves need the label agent-config-reviewed
@@ -87,6 +88,18 @@ staged() {
     fail "A secret is about to be committed. If it is only an example, end its line with a comment that says gitleaks:allow. Replace a real one where it was issued."
 }
 
+# Claude Code's hook stops these lines too, but only in a session that has loaded it. The same pattern
+# is in .claude/hooks/security_guard.py.
+message() {
+  local pattern='co-authored-by:.*(claude|anthropic)|generated (with|by|using) [[*_]*claude'
+  pattern+='|claude-session:|claude\.ai/code/session|noreply@anthropic\.com'
+  [ -f "$1" ] || fail "usage: guards.sh message <file with the commit message>"
+  # `git commit -v` puts the diff below a scissors line. That is not part of the message.
+  if LC_ALL=C sed '/^[^ ] -* >8 -*$/,$d' "$1" | LC_ALL=C grep -niE "$pattern"; then
+    fail "The lines above name Claude as an author. Remove them from the commit message and commit again."
+  fi
+}
+
 secrets() {
   local commits=HEAD
   [ "$(git rev-parse --is-shallow-repository)" = false ] ||
@@ -148,5 +161,6 @@ reviewed() {
 
 case "${1:-}" in
   staged | secrets | workflows | reviewed) "$1" ;;
-  *) fail "usage: guards.sh staged|secrets|workflows|reviewed" ;;
+  message) message "${2:-}" ;;
+  *) fail "usage: guards.sh staged|message|secrets|workflows|reviewed" ;;
 esac

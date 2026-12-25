@@ -436,6 +436,12 @@ _WRAPPER_ARGS = {
     "sudo": ("-u", "-g", "-h", "-p", "-C"), "time": (),
     "xargs": ("-I", "-n", "-P", "-L", "-d", "-s", "-E"),
 }
+#: Lines that name Claude as an author. The same pattern is in .github/guards.sh, for git's own hook.
+_ATTRIBUTION = re.compile(
+    r"co-authored-by:.*(claude|anthropic)|generated (with|by|using) [\[*_]*claude|claude-session:"
+    r"|claude\.ai/code/session|noreply@anthropic\.com", re.I)
+_MESSAGE_FILE = re.compile(r"^(?:-[a-zA-Z]*F|--(?:file|body-file|notes-file|input|field))$")
+_MESSAGE_FILE_JOINED = re.compile(r"^(?:-F|--(?:file|body-file|notes-file|input|field)=)(.+)")
 
 
 def _skip_options(argv, with_value=()):
@@ -468,10 +474,26 @@ class Guard:
     def __init__(self, cwd, raw):
         self.cwd, self.raw, self.found = cwd, raw, []
         self.moves = bool(re.search(r"\b(cd|pushd)\b", raw))
+        self.attributed = False
 
     def add(self, level, message):
         if (level, message) not in self.found:
             self.found.append((level, message))
+
+    def attribution(self, args):
+        """Does a commit message or pull request text, inline or in a file, name Claude as an author?"""
+        texts = [self.raw]
+        for flag, value in zip(args, args[1:] + [""]):
+            joined = _MESSAGE_FILE_JOINED.match(flag)
+            path = value if _MESSAGE_FILE.match(flag) else joined.group(1) if joined else ""
+            path = os.path.join(self.cwd, os.path.expanduser(path.split("=@")[-1]))
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        texts.append(handle.read(400_000))
+                except OSError:
+                    pass
+        self.attributed = self.attributed or any(_ATTRIBUTION.search(text) for text in texts)
 
     # -- entry -----------------------------------------------------------------
     def check(self, text, depth=0):
@@ -777,6 +799,9 @@ class Guard:
             if re.search(r"^(repo (delete|edit|archive)|pr merge|release (create|delete|edit)|secret (set|delete|remove)|variable (set|delete)|workflow (run|disable)|run delete|auth (login|logout|refresh)|ssh-key|gpg-key)", text) \
                     or (text.startswith("api") and re.search(r"(-X|--method)[ =]*(DELETE|PUT|PATCH|POST)", text)):
                 self.add(ASK, "changes GitHub (gh %s)" % self.short(text))
+            if re.search(r"^(pr|issue|release) (create|new|edit|comment|review|merge)\b", text) or (
+                    text.startswith("api") and _flag(args, "fF", "--field", "--raw-field", "--input")):
+                self.attribution(args)
             return
         if name != "git":
             return
@@ -787,6 +812,8 @@ class Guard:
             return
         verb, rest = sub[0], sub[1:]
         ops = _operands(rest)
+        if verb in ("commit", "merge", "tag"):
+            self.attribution(rest)
         text = None
         if verb == "reset" and "--hard" in rest:
             text = "git reset --hard throws away uncommitted work"
@@ -1005,9 +1032,15 @@ def pre_tool(data):
         written = str(tool_input.get("content", "")) + str(tool_input.get("new_string", "")) + str(tool_input.get("new_source", ""))
         if re.search(r"\[REDACTED:[\w-]+\]", written):
             guard.add(DENY, "this would write a [REDACTED:...] marker over the real value; leave that line alone")
+    denied = [m for level, m in guard.found if level == DENY]
+    if guard.attributed and not denied:
+        return {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": DENY,
+            "permissionDecisionReason": "Commit hook: this text names Claude as an author. Fluxrate wants no such line in a "
+                                        "commit message or on GitHub: no Co-Authored-By for Claude, no \"Generated with\" "
+                                        "line, no session link. Write the text again without it and run the command again."}}
     if not guard.found:
         return None
-    denied = [m for level, m in guard.found if level == DENY]
     level, messages = (DENY, denied) if denied else (ASK, [m for _, m in guard.found])
     reason = "Security hook: " + "; ".join(messages[:4]) + "."
     if level == ASK and data.get("permission_mode") == "bypassPermissions":
