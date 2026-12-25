@@ -23,8 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The floor in go.mod, the two releases Go supports, and the current one on every OS
-        # customers deploy to.
+        # The floor in go.mod and the two releases Go supports. The newest also runs on the other
+        # systems customers deploy to.
         go: ["1.22.x", "oldstable", "stable"]
         os: [ubuntu-latest]
         include:

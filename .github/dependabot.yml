@@ -1,5 +1,6 @@
 version: 2
 updates:
+  # The cooldown leaves a week for a bad release to be noticed. Security fixes don't wait.
   # Keeps the SHA-pinned actions current, so pinning never means running stale code.
   - package-ecosystem: github-actions
     directory: /

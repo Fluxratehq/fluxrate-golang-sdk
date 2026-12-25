@@ -1,11 +1,12 @@
 name: Release
 
 # To release:
-#   1. In a pull request, set `billing.Version` and the date of its CHANGELOG entry (CI refuses
-#      the pull request when the two versions disagree), and merge it to `main`.
-#   2. Push the tag `vX.Y.Z` on that commit.
+#   1. In a pull request, set `billing.Version` and the date of its CHANGELOG entry, and merge it
+#      to `main`. CI fails when the two versions disagree.
+#   2. Check that the entry has a date, not "Unreleased": CI accepts both.
+#   3. Push the tag `vX.Y.Z` on that commit.
 #
-# The tag itself is the release: Go modules are served from it, and the module proxy keeps the
+# The tag itself is the release: Go modules are served from it, and the module proxy can keep the
 # first copy it sees for good. Nothing below can take a wrong tag back: retract it in go.mod and
 # release the next version. What this workflow adds is a GitHub Release with a source archive, its
 # SBOM, and signed build provenance that customers can verify
