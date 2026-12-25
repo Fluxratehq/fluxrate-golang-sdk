@@ -1,0 +1,16 @@
+{
+  "rules": [
+    {"files": ["*.go"],
+      "run": [
+        ["gofmt", "-w", "{files}"]
+      ]},
+    {"files": ["*.go"], "skip": ["examples/*"],
+      "run": [
+        ["go", "vet", "./..."]
+      ]},
+    {"files": ["examples/*.go"], "cwd": "examples",
+      "run": [
+        ["go", "vet", "."]
+      ]}
+  ]
+}
