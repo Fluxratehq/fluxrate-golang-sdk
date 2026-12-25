@@ -19,9 +19,9 @@ on:
 permissions:
   contents: read
 
-# One release at a time, and never stopped halfway.
+# Never stopped halfway. One group per tag: a shared one drops a waiting release when a third comes.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
