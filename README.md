@@ -194,6 +194,13 @@ same answer.
 
 [`examples/`](examples/) is a complete HTTP service with graceful shutdown.
 
+## Development
+
+```bash
+go test -race ./...                  # as CI does
+git config core.hooksPath .githooks  # once: refuse a commit that holds a secret
+```
+
 ## Versioning
 
 Semantic versioning. Releases before 1.0 may change the API in a minor version; see

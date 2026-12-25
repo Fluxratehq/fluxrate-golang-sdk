@@ -97,7 +97,7 @@ secrets() {
   fi
   # --remerge-diff: git shows nothing for a merge otherwise, not even a key typed into a conflict.
   gitleaks --log-opts="--remerge-diff $commits" ||
-    fail "A secret is in these commits. Replace it where it was issued: a new commit without it is not enough. A harmless one goes in .gitleaksignore, by the fingerprint above."
+    fail "A secret is in these commits. Replace it where it was issued: a new commit without it is not enough. For a harmless one, amend the commit with a gitleaks:allow comment on that line, or put the fingerprint above in .gitleaksignore."
 }
 
 workflows() {
@@ -112,20 +112,27 @@ workflows() {
   fetch actionlint
   "$tool" || failed=1
   fetch zizmor
-  "$tool" --offline .github || failed=1
+  # --no-config: a zizmor.yml outside .github/ could switch rules off, and nothing would run here.
+  "$tool" --offline --no-config .github || failed=1
+  # zizmor reports these only at a level that is too noisy for the rest.
+  if grep -rnE 'docker://' .github --include='*.yml' --include='*.yaml' | grep -v '@sha256:'; then
+    echo "The images above need a digest: docker://name@sha256:..."
+    failed=1
+  fi
   [ "$failed" = 0 ] || fail "Fix the problems above in .github/"
 }
 
 # A worm reported in December 2026 spreads by committing files that an agent, an editor or a git
-# hook runs by itself. The label says that a person read them. It is a reminder, not a lock: whoever
-# can push here can also add the label.
+# hook runs by itself. The last row can switch off the secret scan. The label says that a person read
+# the changes. It is a reminder, not a lock: whoever can push here can also add the label.
 reviewed() {
   local name paths=() files
   if ! is_pull_request; then return; fi
   require_merge_commit
   # In any folder and any letter case. The second form is for what is inside a folder.
-  for name in .claude .github .vscode .cursor .gemini .githooks .husky \
-    .mcp.json CLAUDE.md AGENTS.md .pre-commit-config.yaml; do
+  for name in .claude .github .vscode .cursor .gemini .codex .devcontainer .githooks .husky \
+    .mcp.json CLAUDE.md CLAUDE.local.md AGENTS.md GEMINI.md .cursorrules .pre-commit-config.yaml \
+    .gitleaks.toml .gitleaksignore .gitattributes; do
     paths+=(":(top,icase,glob)**/$name" ":(top,icase,glob)**/$name/**")
   done
   files=$(git diff --name-only --no-renames 'HEAD^1' HEAD -- "${paths[@]}") || fail "git diff failed."
@@ -133,7 +140,7 @@ reviewed() {
     echo "No such file changed"
     return
   fi
-  echo "These files can run by themselves, on a developer's machine or in CI:"
+  echo "These files can run by themselves, on a developer's machine or in CI, or switch off a check:"
   echo "$files"
   [ "${REVIEWED:-}" = true ] ||
     fail "Read the changes to the files above, then add the label agent-config-reviewed to the pull request. CI starts again by itself."
