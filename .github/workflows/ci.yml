@@ -23,12 +23,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The floor in go.mod and the two releases Go supports. The newest also runs on the other
-        # systems customers deploy to.
+        # The floor in go.mod and the two releases Go supports. The newest also runs on Windows.
+        # No macOS: nothing in the SDK depends on the system, and its runners can take too long to start.
         go: ["1.22.x", "oldstable", "stable"]
         os: [ubuntu-latest]
         include:
-          - { go: "stable", os: macos-latest }
           - { go: "stable", os: windows-latest }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
