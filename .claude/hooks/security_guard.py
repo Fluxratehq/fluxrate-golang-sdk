@@ -4,7 +4,7 @@
 # fmt: off
 """Claude Code security hook: keeps secrets away from the agent and stops dangerous commands.
 
-One script, three events (see .claude/settings.json):
+One script, three events (see .claude/settings.json), and one command that CI uses (`terraform-tests`):
 
   PreToolUse        deny: reading/changing secret files, printing secrets, catastrophic deletes
                     ask : destructive or risky commands (the user must approve each one)
@@ -13,6 +13,9 @@ One script, three events (see .claude/settings.json):
 
 The values to redact come from the .env files themselves. They are read by this process only and
 are never printed: messages name a variable, never its value.
+
+Terraform: the agent may run fmt, validate, `init -backend=false` and mocked plan tests. Everything that
+reaches state, a plan or an AWS account is denied, not asked: CLAUDE.md of the deployment repository.
 
 This is a guardrail, not an OS sandbox. Code that the agent runs (the app, tests) can still open
 .env; the PostToolUse redaction is what keeps the values out of the conversation then.
@@ -42,6 +45,9 @@ _TEMPLATE = r"(?:example|sample|template|tmpl|dist|defaults?|schema)"
 ENV_NAME = re.compile(
     r"(?<![\w)\]])\.env(?:rc)?(?![\w-])(?!(?:\.[\w-]+)*\.%s(?![\w-]))" % _TEMPLATE, re.I)
 _KEY_FILE = re.compile(r".+\.(pem|key|p12|pfx|jks|keystore|ppk|env)$", re.I)
+#: Terraform writes every value into its state and plan files as readable text.
+_TF_SECRET = re.compile(r"^(?:(?:.*\.)?(?:tfstate(?:\..+)?|tfplan(?:\..+)?|tfvars(?:\.json)?)|plan\.out)$", re.I)
+_TF_SECRET_CODE = re.compile(r"""["'](?:[^"'*\s]*[./])?(?:(?:tfstate|tfplan)(?:\.\w+)*|tfvars(?:\.json)?)["']""", re.I)
 _SECRET_NAMES = {
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "_netrc", ".pgpass", ".git-credentials",
     ".pypirc", ".my.cnf", ".vault-token", ".zsh_history", ".bash_history", ".psql_history",
@@ -69,7 +75,7 @@ def is_secret_path(raw, cwd):
         name = os.path.basename(candidate).lower()
         if name in _PUBLIC or name.endswith(".pub"):
             continue
-        if ENV_NAME.match(name) or _KEY_FILE.match(name) or name in _SECRET_NAMES:
+        if ENV_NAME.match(name) or _KEY_FILE.match(name) or _TF_SECRET.match(name) or name in _SECRET_NAMES:
             return True
         low = candidate.lower()
         if any(low == d.lower() or low.startswith(d.lower() + "/") for d in _SECRET_DIRS):
@@ -399,6 +405,167 @@ def parse(text):
     return cmds, nested
 
 
+# --------------------------------------------------------------------------- Terraform tests
+
+def _hcl_string_end(text, i):
+    """Index just past the quote that closes the string starting before i. `${...}` can hold strings."""
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == '"':
+            return i + 1
+        elif text[i:i + 3] in ("$${", "%%{"):
+            i += 3
+        elif text[i:i + 2] in ("${", "%{"):
+            i, depth = i + 2, 1
+            while depth:
+                if i >= len(text):
+                    raise ParseError
+                if text[i] == '"':
+                    i = _hcl_string_end(text, i + 1)
+                    continue
+                depth += {"{": 1, "}": -1}.get(text[i], 0)
+                i += 1
+        else:
+            i += 1
+    raise ParseError
+
+
+def _hcl_clean(text):
+    """The text without comments and heredocs, and with every string but a plain name emptied."""
+    out, i = [], 0
+    while i < len(text):
+        heredoc = re.compile(r"<<-?([\w.-]+)[ \t]*\r?\n").match(text, i)
+        if text[i] == "#" or text.startswith("//", i):
+            i = text.find("\n", i)
+            if i < 0:
+                break
+        elif text.startswith("/*", i):
+            i = text.find("*/", i + 2) + 2
+            if i < 2:
+                raise ParseError
+        elif text[i] == '"':
+            stop = _hcl_string_end(text, i + 1)
+            out.append(text[i:stop] if re.match(r'^"[\w./-]+"$', text[i:stop]) else '""')
+            i = stop
+        elif heredoc:
+            end = re.compile(r"^[ \t]*%s[ \t]*\r?$" % re.escape(heredoc.group(1)), re.M).search(text, heredoc.end())
+            if not end:
+                raise ParseError
+            out.append('""')
+            i = end.end()
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _hcl_blocks(clean):
+    """[(words before the brace, text inside)] for the outermost braces of a cleaned text."""
+    blocks, depth, start, head = [], 0, 0, ""
+    for i, c in enumerate(clean):
+        if c == "{":
+            if not depth:
+                head, start = clean[start:i].split("\n")[-1], i + 1
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth < 0:
+                raise ParseError
+            if not depth:
+                blocks.append((re.findall(r"[\w.-]+", head), clean[start:i]))
+                start = i + 1
+    if depth:
+        raise ParseError
+    return blocks
+
+
+def _outside_braces(text):
+    """A cleaned text without what is inside its braces."""
+    while "{" in text:
+        text = re.sub(r"\{[^{}]*\}", "", text)
+    return text
+
+
+def _hcl_read(path):
+    with open(path, encoding="utf-8") as handle:
+        return _hcl_blocks(_hcl_clean(handle.read()))
+
+
+def _alias(inside):
+    return (re.findall(r"^\s*alias\s*=\s*\"([\w-]+)\"", _outside_braces(inside), re.M) or [""])[0]
+
+
+def _names(providers):
+    return ", ".join(sorted(".".join(filter(None, p)) for p in providers))
+
+
+def _terraform_providers(folder, seen):
+    """{(provider, alias)} that a folder uses, with the local modules it calls."""
+    folder = os.path.realpath(folder)
+    if folder in seen:
+        return set()
+    seen.add(folder)
+    if glob.glob(os.path.join(glob.escape(folder), "*.tf.json")):
+        raise ParseError
+    used = set()
+    for path in glob.glob(os.path.join(glob.escape(folder), "*.tf")):
+        for head, inside in _hcl_read(path):
+            kind, name = head[0] if head else "", head[1] if len(head) > 1 else ""
+            if kind == "provider":
+                used.add((name, _alias(inside)))
+            elif kind in ("resource", "data", "ephemeral") and not name.startswith("terraform_"):
+                if not re.search(r"^\s*provider\s*=", _outside_braces(inside), re.M):
+                    used.add((name.split("_")[0], ""))
+            elif kind == "module":
+                for source in re.findall(r"^\s*source\s*=\s*\"(\.[^\"]*)\"", inside, re.M):
+                    used |= _terraform_providers(os.path.join(folder, source), seen)
+            elif kind == "terraform":
+                for inner, listed in _hcl_blocks(inside):
+                    if inner == ["required_providers"]:
+                        used.update((name, "") for name in re.findall(r"^\s*([\w-]+)\s*=", _outside_braces(listed), re.M))
+    return used
+
+
+def terraform_test_problems(folder, tests="tests"):
+    """Why `terraform test` in this folder could create something real. Empty when it can't."""
+    places = [os.path.join(glob.escape(folder), "*.tftest."), os.path.join(glob.escape(os.path.join(folder, tests)), "**", "*.tftest.")]
+    files = sorted({f for place in places for f in glob.glob(place + "hcl", recursive=True) + glob.glob(place + "json", recursive=True)})
+    if not files:
+        return ["no test file in %s or its %s folder" % (folder, tests)]
+    problems, path = [], folder
+    try:
+        providers = _terraform_providers(folder, set())
+        for path in files:
+            name = os.path.relpath(path, folder)
+            if path.endswith(".json"):
+                problems.append("%s is JSON, which is not checked; write it as .tftest.hcl" % name)
+                continue
+            blocks = _hcl_read(path)
+            mocked = {(head[1], _alias(inside)) for head, inside in blocks if head[:1] == ["mock_provider"] and len(head) > 1}
+            if not mocked:
+                problems.append("%s has no mock_provider" % name)
+            elif providers - mocked:
+                problems.append("%s has no mock_provider for %s" % (name, _names(providers - mocked)))
+            if any(head[:1] == ["provider"] for head, _ in blocks):
+                problems.append("%s uses a real provider" % name)
+            for head, inside in blocks:
+                if head[:1] == ["run"]:
+                    label = "%s: run %s" % (name, " ".join(head[1:]))
+                    if re.findall(r"^\s*command\s*=\s*(\S+)", _outside_braces(inside), re.M) != ["plan"]:
+                        problems.append("%s does not say command = plan" % label)
+                    for inner, module in _hcl_blocks(inside):
+                        source = re.findall(r"^\s*source\s*=\s*\"(\.[^\"]*)\"", module, re.M) if inner == ["module"] else []
+                        missing = {p for f in source for p in _terraform_providers(os.path.join(folder, f), set())} - mocked - providers
+                        if missing:
+                            problems.append("%s has no mock_provider for %s" % (label, _names(missing)))
+                    if any(inner[:1] == ["backend"] for inner, _ in _hcl_blocks(inside)):
+                        problems.append("%s uses a real backend" % label)
+    except (OSError, UnicodeDecodeError, ParseError):
+        problems.append("%s, or a .tf file it tests, could not be checked" % os.path.relpath(path, folder))
+    return problems
+
+
 # --------------------------------------------------------------------------- command rules
 
 _KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time",
@@ -436,6 +603,16 @@ _WRAPPER_ARGS = {
     "sudo": ("-u", "-g", "-h", "-p", "-C"), "time": (),
     "xargs": ("-I", "-n", "-P", "-L", "-d", "-s", "-E"),
 }
+_TERRAFORM = {"terraform", "tofu", "terragrunt"}
+#: Subcommands that reach state, a plan or the cloud, for texts where anything else may follow the name.
+_TF_VERBS = (r"apply|console|destroy|force-unlock|get|graph|import|init|login|logout|metadata|modules|output|plan|providers|query"
+             r"|refresh|show|stacks|state|taint|test|untaint|workspace")
+_TF_CODE = re.compile(
+    r"""(?:["']|[;&|]\s*)(?:[\w./~-]*/)?(?:terraform|tofu|terragrunt)["']?[\s,]+(?:["']?-[^\s"']+["']?[\s,]+)*["']?(?!init\b[^\n]*-backend=false)(%s)\b""" % _TF_VERBS)
+_AWS = (r"(?:cloud\w+|code\w+|configure|dynamodb|ec2|ecr|ecs|elbv2|events|iam|kms|lambda|logs|rds|route53|s3|s3api|scheduler"
+        r"|secretsmanager|ses|sesv2|sns|sqs|ssm|sso|sts|wafv2)")
+_AWS_CODE = re.compile(r"""["'](?:[\w./~-]*/)?aws["']?[\s,]+(?:["']?-[^\s"']+["']?[\s,]+)*["']?%s\b""" % _AWS)
+_FOR_A_PERSON = "is for a person, from the AWS console (CLAUDE.md of the deployment repository)"
 #: Lines that name Claude as an author. The same pattern is in .github/guards.sh, for git's own hook.
 _ATTRIBUTION = re.compile(
     r"co-authored-by:.*(claude|anthropic)|generated (with|by|using) [\[*_]*claude|claude-session:"
@@ -530,35 +707,46 @@ class Guard:
         for piece in {word, word.split("=", 1)[-1], re.split(r"[@:]", word)[-1]}:
             if not piece or len(piece) > 1000 or re.search(r"[\s()'\";|]", piece):
                 continue
-            named = "/" in piece or os.path.exists(os.path.join(self.cwd, piece)) or piece in _SECRET_NAMES
+            pattern = re.search(r"[*?\[]", piece)
+            named = "/" in piece or os.path.exists(os.path.join(self.cwd, piece)) or piece in _SECRET_NAMES or (
+                _TF_SECRET.match(piece) and not pattern)
             if named and not piece.startswith(("http://", "https://")) and is_secret_path(piece, self.cwd):
                 return self.add(DENY, "touches a secret file (%s)" % self.short(piece))
-            if re.search(r"[*?\[]", piece):
+            if pattern:
                 self.glob_word(piece)
 
     def glob_word(self, piece):
-        if not self.moves:
-            path = os.path.expanduser(piece)
-            path = path if os.path.isabs(path) else os.path.join(self.cwd, path)
-            for hit in glob.iglob(path):
+        folders = self.folders()
+        if len(folders) > 1 and re.match(r"\s*(cd|pushd)\s", self.raw):
+            del folders[0]  # nothing runs here before the first cd
+        for folder in folders:
+            for hit in glob.iglob(os.path.join(folder, os.path.expanduser(piece))):
                 if is_secret_path(hit, self.cwd) and os.path.basename(hit).lower() not in _PUBLIC:
                     return self.add(DENY, "the pattern %s matches a secret file" % self.short(piece))
-        elif any(p[:1] in (".", "[") and p not in (".", "..") and fnmatch.fnmatch(".env", p)
+        if not self.moves:
+            return
+        if any(p[:1] in (".", "[") and p not in (".", "..") and fnmatch.fnmatch(".env", p)
                  for p in piece.split("/")):
             self.add(DENY, "the pattern %s matches env files" % self.short(piece))
+        elif _TF_SECRET.match(os.path.basename(piece)):
+            self.add(DENY, "the pattern %s matches Terraform state, plan or variable files" % self.short(piece))
 
     @staticmethod
     def short(word):
         return word if len(word) <= 60 else word[:57] + "..."
 
     def recursive_search(self, name, args):
-        """`grep -r` opens hidden files, .env included, unless told not to."""
+        """`grep -r` opens hidden files, .env included, and Terraform's state, unless told not to."""
         deep = _flag(args, "rR", "--recursive", "--dereference-recursive") if name != "rg" else (
             _flag(args, "u.", "--hidden", "--unrestricted", "--no-ignore"))
         joined = " ".join(args)
-        if not deep or re.search(r"--exclude(=|\s)\S*\.env|(-g|--glob)[=\s]*!\S*\.env|--exclude=\.\*", joined):
+        skips = r"(--exclude[=\s]|(-g|--glob)[=\s]*!)\S*\.%s"
+        env = not re.search(skips % "env" + r"|--exclude=\.\*", joined)
+        state = not all(re.search(skips % kind, joined) for kind in ("tfstate", "tfplan", "tfvars"))
+        if not deep or not (env or state):
             return
-        if re.search(r"--include(=|\s)", joined) and not ENV_NAME.search(joined):
+        if re.search(r"--include(=|\s)", joined) and not ENV_NAME.search(joined) and not re.search(
+                r"--include[=\s]\S*tf(state|plan|vars)", joined):
             return
         roots = [r for r in _operands(args)[1:] if r] or ["."]
         budget = 4000
@@ -566,7 +754,11 @@ class Guard:
             base = os.path.join(self.cwd, os.path.expanduser(root))
             for folder, dirs, files in os.walk(base):
                 dirs[:] = [d for d in dirs if d not in ("node_modules", ".venv", ".git", ".next", "__pycache__")]
-                if any(is_secret_path(os.path.join(folder, f), self.cwd) for f in files if "env" in f.lower()):
+                if state and any(_TF_SECRET.match(f) for f in files):
+                    return self.add(DENY, "a recursive search here would open Terraform state, plan or variable files; add "
+                                          "--exclude='*.tfstate*' --exclude='*.tfplan' --exclude='*.tfvars*' (rg: -g '!*.tfstate*' ...) "
+                                          "or search a narrower folder")
+                if env and any(is_secret_path(os.path.join(folder, f), self.cwd) for f in files if "env" in f.lower()):
                     return self.add(DENY, "a recursive search here would open an env file; "
                                           "add --exclude='.env*' (rg: -g '!.env*') or search a narrower folder")
                 budget -= 1
@@ -674,6 +866,7 @@ class Guard:
         self.check_words(name, args, feeds_xargs)
         self.printing(name, args)
         self.destructive(name, args)
+        self.cloud(name, args, depth)
         self.git(name, args)
         self.docker(name, args, cmd, depth)
         self.supply_chain(name, args, cmd)
@@ -691,8 +884,11 @@ class Guard:
             folder = parent
 
     def local_bin(self, name):
-        folders = [self.cwd] + [os.path.join(self.cwd, m) for m in re.findall(r"\bcd\s+([^\s;&|]+)", self.raw)]
-        return any(self.local(os.path.normpath(os.path.expanduser(f)), name) for f in folders)
+        return any(self.local(os.path.normpath(f), name) for f in self.folders())
+
+    def folders(self):
+        """Where the command may run: here, and each folder it changes to."""
+        return [self.cwd] + [os.path.join(self.cwd, os.path.expanduser(m)) for m in re.findall(r"\b(?:cd|pushd)\s+([^\s;&|]+)", self.raw)]
 
     # -- printing secrets ------------------------------------------------------
     def printing(self, name, args):
@@ -772,11 +968,11 @@ class Guard:
         elif name in ("prisma", "supabase", "drizzle-kit", "sequelize", "knex", "rails", "rake") and re.search(
                 r"\breset\b|--force-reset|--accept-data-loss|\bdrop\b|rollback|db:(drop|reset)", " ".join(args)):
             self.add(ASK, "resets the database")
-        elif name in ("terraform", "tofu", "pulumi") and any(a in ("apply", "destroy", "up", "import") for a in args):
+        elif name == "pulumi" and any(a in ("destroy", "up", "import") for a in args):
             self.add(ASK, "changes cloud infrastructure")
         elif name in ("kubectl", "helm") and any(a in ("delete", "apply", "drain", "scale", "uninstall", "upgrade", "replace", "patch", "exec") for a in args):
             self.add(ASK, "changes a cluster")
-        elif name in ("aws", "az", "gcloud") and re.search(r"\b(delete|terminate|remove|rm|rb|purge|put|create|update|cp|sync|deploy)", " ".join(args)):
+        elif name in ("az", "gcloud") and re.search(r"\b(delete|terminate|remove|rm|rb|purge|put|create|update|cp|sync|deploy)", " ".join(args)):
             self.add(ASK, "changes cloud resources")
         elif name == "stripe" and "--live" in args:
             self.add(ASK, "uses live Stripe data")
@@ -792,6 +988,67 @@ class Guard:
                 if a.startswith("-f") or a.startswith("--file") or a.endswith(".sql"):
                     self.add(ASK, "runs a SQL file against a database")
                     break
+
+    # -- Terraform and AWS -----------------------------------------------------
+    def cloud(self, name, args, depth):
+        """The agent writes Terraform and checks it offline; a person runs what reaches an account."""
+        if name in _TERRAFORM:
+            return self.terraform(args)
+        if re.match(r"^[$`]", name) and re.search(r"\b(terraform|tofu|terragrunt)\b", self.raw):  # TF=terraform; $TF plan
+            return self.terraform(args)
+        if name == "aws" and args[:1] not in ([], ["--version"]) and args[-1] != "help":
+            return self.add(DENY, "the aws CLI %s" % _FOR_A_PERSON)
+        if name in _READERS or name in _INTERPRETERS or name in ("git", "gh", "find", "sed", "awk", "gawk"):
+            return
+        # Inside another program: `docker run hashicorp/terraform apply`, `watch "terraform show"`.
+        for i, arg in enumerate(args):
+            if re.match(r"^(\S*/)?(terraform|tofu|terragrunt)([:@]\S*)?$", arg):
+                rest = _skip_options(args[i + 1:])
+                if args[i - 1:i] == ["--entrypoint"]:
+                    rest = rest[1:]  # the image
+                if rest and re.match(r"^(%s)$" % _TF_VERBS, rest[0]):
+                    if rest[0] == "test":
+                        self.add(DENY, "terraform test: run it directly, so that its test files can be checked first")
+                    else:
+                        self.terraform(rest)
+            elif re.match(r"^(\S*/)?aws(-cli)?([:@]\S*)?$", arg) and re.match(
+                    r"^%s$" % _AWS, (_skip_options(args[i + 1:], ("--profile", "--region")) or [""])[0]):
+                self.cloud("aws", args[i + 1:], depth)
+            elif re.match(r"^\s*(\S*/)?(terraform|tofu|terragrunt|aws)\s", arg):
+                self.check(arg, depth + 1)
+
+    def terraform(self, args):
+        rest = _skip_options(args)
+        if not rest or rest[0] in ("fmt", "validate", "version") or args[0] in ("-help", "--help", "-h"):
+            return
+        verb, flags = rest[0], ["-" + a.lstrip("-") for a in rest[1:] if a.startswith("-")]
+        if rest[-1] in ("-help", "--help", "-h") and len(flags) == 1:
+            return
+        if verb == "init":
+            if {a for a in flags if re.match(r"^-backend(=|$)", a)} != {"-backend=false"}:
+                self.add(DENY, "terraform init without -backend=false %s" % _FOR_A_PERSON)
+            elif any(re.match(r"^-(upgrade|from-module)(=|$)", a) for a in flags):
+                self.add(ASK, "changes the locked provider versions or copies a module from elsewhere")
+        elif verb == "test":
+            self.terraform_test([a for a in args if a.startswith("-chdir=")], flags)
+        else:
+            self.add(DENY, "terraform %s %s" % (self.short(verb), _FOR_A_PERSON))
+
+    def terraform_test(self, chdir, flags):
+        folder = os.path.join(self.cwd, os.path.expanduser(chdir[-1].split("=", 1)[1])) if chdir else self.cwd
+        tests = [a.split("=", 1)[1] for a in flags if a.startswith("-test-directory=")]
+        if any(a.startswith("-cloud-run") for a in flags) or "TF_CLI_ARGS" in self.raw:
+            problems = ["no -cloud-run and no TF_CLI_ARGS"]
+        elif "-test-directory" in flags:
+            problems = ["write -test-directory=<folder>, with the equals sign"]
+        elif self.moves:
+            problems = ["use `terraform -chdir=<folder> test` instead of cd, so that its test files can be checked first"]
+        elif ".tftest." in re.sub(r"-filter[=\s]\S+", "", self.raw):
+            problems = ["change the test files in a call of their own, so that they can be checked first"]
+        else:
+            problems = terraform_test_problems(folder, *tests[-1:])
+        for problem in problems:
+            self.add(DENY, "terraform test: %s" % problem)
 
     def git(self, name, args):
         if name == "gh":
@@ -948,29 +1205,41 @@ class Guard:
         script = os.path.join(self.cwd, os.path.expanduser(script))
         if _RESET_NAME.search(os.path.basename(script)):
             self.add(ASK, "runs a reset/destroy script (%s)" % os.path.basename(script))
-        if not os.path.isfile(script) or self.committed(script):
+        if not os.path.isfile(script):
+            return
+        shell = script.endswith((".sh", ".command")) or name in _SHELLS
+        reviewed = self.committed(script)
+        if reviewed and not shell:
             return
         # Not committed means nobody has reviewed it: read it before it runs.
-        if re.match(r"^(%s/Downloads|/tmp|/private/tmp|/var/tmp)/" % re.escape(HOME), script) and "/claude-" not in script:
+        if re.match(r"^(%s/Downloads|/tmp|/private/tmp|/var/tmp)/" % re.escape(HOME), script) and "/claude-" not in script and not reviewed:
             self.add(ASK, "runs a script from a download or temp folder (%s)" % os.path.basename(script))
         try:
             with open(script, encoding="utf-8", errors="replace") as handle:
                 text = handle.read(400_000)
         except OSError:
             return self.add(ASK, "runs a script that could not be read first")
-        label = "uncommitted script %s" % os.path.basename(script)
-        if script.endswith((".sh", ".command")) or name in _SHELLS:
+        label = "%s %s" % ("script" if reviewed else "uncommitted script", os.path.basename(script))
+        if shell:
             before = len(self.found)
             self.check(text, depth + 1)
-            self.found[before:] = [(level, "%s: %s" % (label, m)) for level, m in self.found[before:]]
+            # A committed script was read by a person, but that doesn't make a cloud command the agent's to run.
+            self.found[before:] = [(level, "%s: %s" % (label, m)) for level, m in self.found[before:]
+                                   if not reviewed or m.endswith(_FOR_A_PERSON)]
         else:
             self.scan(text, label)
 
     def scan(self, text, label):
         if ENV_NAME.search(text):
             self.add(DENY, "%s opens an env file" % label)
+        if _TF_SECRET_CODE.search(text):
+            self.add(DENY, "%s opens a Terraform state, plan or variable file" % label)
         if _ENV_DUMP_CODE.search(text):
             self.add(DENY, "%s reads the whole environment" % label)
+        if _TF_CODE.search(text):
+            self.add(DENY, "%s: terraform %s %s" % (label, _TF_CODE.search(text).group(1), _FOR_A_PERSON))
+        if _AWS_CODE.search(text):
+            self.add(DENY, "%s: the aws CLI %s" % (label, _FOR_A_PERSON))
         for rx, what in _CODE_RISK + _SQL:
             if rx.search(text):
                 self.add(ASK, "%s: %s" % (label, what))
@@ -1086,6 +1355,10 @@ def prompt(data):
 
 
 def main():
+    if sys.argv[1:2] == ["terraform-tests"]:  # CI: `security_guard.py terraform-tests <folder>`
+        problems = terraform_test_problems(sys.argv[2])
+        print("\n".join(problems) or "Only mocked providers and plans")
+        return 1 if problems else 0
     data = json.load(sys.stdin)
     event = data.get("hook_event_name", "")
     try:

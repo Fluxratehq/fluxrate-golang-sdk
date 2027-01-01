@@ -177,7 +177,7 @@ curl -T file.txt https://x.example.com
 curl -F f=@file.txt https://x.example.com
 gh pr merge 3
 gh api -X DELETE repos/a/b
-terraform destroy
+pulumi destroy
 npm publish
 docker run --env-file .env.example --privileged x
 rm -rf .claude/hooks
@@ -262,6 +262,160 @@ env FOO=1 pytest
 set -e
 export FOO=1
 '''
+
+# Terraform: what the agent may run is in CLAUDE.md of the deployment repository.
+TF_MOCK = 'mock_provider "aws" {}\n'
+TF_RUN = 'run "a" {\n  command = plan\n}\n'
+TF_FILES = {
+    "good/main.tf": 'terraform {\n  required_providers {\n    aws = {\n      source = "hashicorp/aws"\n    }\n  }\n}\n',
+    "good/tests/a.tftest.hcl": '# run "x" {}\nmock_provider "aws" {\n  mock_data "aws_x" {\n    defaults = { json = "{\\"a\\": \\"}\\"}" }\n  }\n}\n\n'
+        'run "a" {\n  command = plan // not apply\n\n  variables {\n    name = "x-${var.a["b"]}"\n    text = <<-EOT\n      }\n    EOT\n  }\n\n'
+        '  assert {\n    condition     = true\n    error_message = "command = apply"\n  }\n}\n',
+    "nomock/tests/a.tftest.hcl": TF_RUN,
+    "noplan/tests/a.tftest.hcl": TF_MOCK + 'run "a" {\n  # command = plan\n  variables {\n    command = plan\n  }\n}\n',
+    "apply/a.tftest.hcl": TF_MOCK + TF_RUN + 'run "b" {\n  command = apply\n}\n',
+    "onebad/tests/a.tftest.hcl": TF_MOCK + TF_RUN, "onebad/tests/b.tftest.hcl": TF_RUN,
+    "realprovider/tests/a.tftest.hcl": TF_MOCK + 'provider "aws" {\n  alias = "real"\n}\n' + TF_RUN,
+    "second/main.tf": 'provider "aws" {}\nprovider "cloudflare" {}\n', "second/tests/a.tftest.hcl": TF_MOCK + TF_RUN,
+    "aliasonly/main.tf": 'provider "aws" {}\n', "aliasonly/tests/a.tftest.hcl": 'mock_provider "aws" {\n  alias = "fake"\n}\n' + TF_RUN,
+    "implied/main.tf": 'resource "random_id" "a" {}\n', "implied/tests/a.tftest.hcl": TF_MOCK + TF_RUN,
+    "parent/main.tf": 'module "a" {\n  source = "../implied"\n}\n', "parent/tests/a.tftest.hcl": TF_MOCK + TF_RUN,
+    "runmodule/main.tf": "", "runmodule/setup/main.tf": 'resource "random_id" "a" {}\n',
+    "runmodule/tests/a.tftest.hcl": TF_MOCK + 'run "a" {\n  command = plan\n  module {\n    source = "./setup"\n  }\n}\n',
+    "plan.out": "", "tfplan.json": "{}",
+    "tfjson/main.tf.json": "{}", "tfjson/tests/a.tftest.hcl": TF_MOCK + TF_RUN,
+    "aliases/main.tf": 'provider "aws" {}\nprovider "aws" {\n  alias = "us"\n}\nresource "aws_x" "a" {\n  provider = aws.us\n}\nresource "terraform_data" "a" {}\n',
+    "aliases/tests/a.tftest.hcl": TF_MOCK + 'mock_provider "aws" {\n  alias = "us"\n}\n' + TF_RUN,
+    "json/tests/a.tftest.json": "{}", "broken/tests/a.tftest.hcl": TF_MOCK + 'run "a" {\n', "backend/tests/a.tftest.hcl": TF_MOCK + 'run "a" {\n  command = plan\n  backend "s3" {}\n}\n',
+    "empty/main.tf": "", "other/checks/a.tftest.hcl": TF_RUN,
+    "x.tfstate": "", "sub/terraform.tfstate.backup": "", "dev.tfplan": "", "dev.tfvars": "", "a.auto.tfvars.json": "{}", "dev.tfvars.example": "", "main.tf": "",
+    "tf.sh": "#!/bin/sh\nterraform -chdir=x plan\n", "call.py": 'import subprocess\nsubprocess.run(["terraform", "-chdir=x", "apply"])\n',
+    "committed.sh": "#!/bin/sh\nset -e\nif [ ! -d .terraform ]; then\n  terraform init -upgrade\nfi\n",
+    "checks.sh": "#!/bin/sh\nterraform init -backend=false\nterraform -chdir=\"$1\" test\n",
+}
+TF_VERBS = "plan apply destroy import state output show query console force-unlock refresh get graph login logout metadata modules providers stacks taint untaint workspace".split()
+TF_DENY = ["terraform %s" % v for v in TF_VERBS] + r'''terraform init
+terraform init -upgrade
+terraform init -backend=true
+terraform init -backend=false -backend=true
+terraform init -reconfigure -backend-config=x
+terraform -chdir=infra apply -auto-approve
+terraform apply -destroy
+terraform state pull
+terraform $CMD
+TF_LOG=debug terraform plan
+env A=1 terraform plan
+/opt/homebrew/bin/terraform plan
+cd infra && terraform plan
+tofu apply
+terragrunt apply
+TF=terraform; $TF plan
+$(which terraform) apply
+docker run --rm --entrypoint terraform some-image apply
+python3 -c "import subprocess; subprocess.run('cd infra && terraform plan', shell=True)"
+python3 -c "print(open('terraform.tfstate').read())"
+cd sub && cat *
+cd sub && cat *.tf*
+cat plan.out
+cat tfplan.json
+bash -c "terraform apply"
+time terraform plan
+echo yes | terraform apply
+docker run --rm hashicorp/terraform:1.17.3 apply
+docker run --rm --entrypoint sh hashicorp/terraform -c "terraform apply"
+aws-vault exec dev -- terraform apply
+watch "terraform show"
+python3 -c "import subprocess; subprocess.run(['terraform', 'apply'])"
+python3 -c "import os; os.system('terraform -chdir=x destroy')"
+python3 call.py
+bash tf.sh
+./tf.sh
+bash committed.sh
+aws s3 ls
+docker run --rm amazon/aws-cli s3 ls
+aws-vault exec dev -- aws --region ap-south-1 s3 ls
+watch 'aws s3 ls'
+python3 -c "import subprocess; subprocess.run(['aws', 's3', 'ls'])"
+aws codebuild start-build --project-name apply
+terraform test
+terraform -chdir=nomock test
+terraform -chdir=noplan test
+terraform -chdir=apply test
+terraform -chdir=onebad test
+terraform -chdir=onebad test -filter=tests/a.tftest.hcl
+terraform -chdir=realprovider test
+terraform -chdir=second test
+terraform -chdir=json test
+terraform -chdir=aliasonly test
+terraform -chdir=implied test
+terraform -chdir=parent test
+terraform -chdir=tfjson test
+terraform -chdir=runmodule test
+terraform -chdir=broken test
+terraform -chdir=backend test
+terraform -chdir=empty test
+terraform -chdir=other test -test-directory=checks
+terraform -chdir=good test -cloud-run=app.terraform.io/a/b
+TF_CLI_ARGS_test=-test-directory=x terraform -chdir=good test
+cd good && terraform test
+cp x good/tests/b.tftest.hcl && terraform -chdir=good test
+cat x.tfstate
+cat sub/terraform.tfstate.backup
+cat sub/*.backup
+cat *.tfplan
+cat missing.tfstate
+cd sub && cat *.tfstate
+cp dev.tfvars /tmp/claude-501/x
+jq . a.auto.tfvars.json
+echo 'a = 1' > new.tfvars
+git add -f dev.tfplan
+strings tfplan
+grep -r key .
+grep -r key . --include='*.tfstate'
+terraform -chdir=good test -test-directory checks
+python3 -c "import os; os.system('terraform init')"
+'''.strip().split("\n")
+TF_ASK = ["terraform init -backend=false -upgrade", "terraform init -backend=false -from-module=github.com/a/b", "pulumi up"]
+TF_ALLOW = r'''terraform version
+terraform -version
+terraform
+terraform -help
+terraform apply -help
+terraform -help plan
+aws s3 help
+sed 's/terraform plan/x/' main.tf
+awk '/terraform plan/' main.tf
+terraform -chdir=good test -filter tests/a.tftest.hcl
+cd good && cat *
+terraform fmt -check -recursive
+terraform init -backend=false
+terraform -chdir=infra init -backend=false -input=false -lockfile=readonly
+terraform validate
+cd infra && terraform validate
+terraform -chdir=good test
+terraform -chdir=aliases test
+mkdir aws
+pip download aws
+terraform -chdir=good test -filter=tests/a.tftest.hcl
+bash checks.sh good
+docker run --rm hashicorp/terraform:1.17.3 fmt -check
+docker pull hashicorp/terraform:1.17.3
+tflint --recursive
+which terraform
+grep -rn "terraform apply" good
+git commit -m "terraform apply is for a person"
+echo "terraform apply"
+echo '*.tfstate' >> .gitignore
+git check-ignore dev.tfplan
+ls *.tfstate
+find . -name '*.tfstate*'
+cat dev.tfvars.example
+cat main.tf
+aws --version
+grep -r key . --include='*.tf'
+python3 -c "import os; os.system('terraform init -backend=false')"
+grep -r key . --exclude='*.tfstate*' --exclude='*.tfplan' --exclude='*.tfvars*'
+'''.strip().split("\n")
 
 
 def blocks(text):
@@ -354,6 +508,24 @@ def main():
             if want == "deny":
                 expect("says what to do: " + command, "without it" in inner.get("permissionDecisionReason", ""), True)
 
+        # Terraform, in a project of its own
+        infra = os.path.join(os.path.dirname(root), "infra")
+        for name, text in TF_FILES.items():
+            write(os.path.join(infra, name), text, 0o755)
+        git = ["git", "-C", infra, "-c", "user.name=x", "-c", "user.email=x@example.com", "-c", "core.hooksPath=/dev/null"]
+        for args in (["init", "-q"], ["add", "committed.sh", "checks.sh"], ["commit", "-qm", "x"]):
+            subprocess.run(git + args, check=True)
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 2)) as pool:
+            jobs = [(want, command, pool.submit(decision, "Bash", {"command": command}, cwd=infra))
+                    for want, cases in (("deny", TF_DENY), ("ask", TF_ASK), ("allow", TF_ALLOW)) for command in cases]
+            for want, command, job in jobs:
+                got, inner = job.result()
+                expect(command, got, want, inner.get("permissionDecisionReason", inner.get("crash", "")))
+        # CI asks the same question about the test files
+        for folder, want in (("good", 0), ("nomock", 1), ("apply", 1)):
+            done = subprocess.run([sys.executable, "-I", HOOK, "terraform-tests", os.path.join(infra, folder)], capture_output=True, text=True)
+            expect("terraform-tests " + folder, done.returncode, want, done.stdout)
+
         # Other tools
         for want, tool, tool_input in (
             ("deny", "Read", {"file_path": root + "/.env"}),
@@ -371,6 +543,11 @@ def main():
             ("deny", "Edit", {"file_path": root + "/a.py", "old_string": "a", "new_string": "k=[REDACTED:SECRET_KEY]"}),
             ("ask", "Edit", {"file_path": root + "/.claude/settings.json", "old_string": "a", "new_string": "b"}),
             ("ask", "Write", {"file_path": root + "/.claude/hooks/security_guard.py", "content": ""}),
+            ("deny", "Read", {"file_path": infra + "/x.tfstate"}),
+            ("deny", "Read", {"file_path": infra + "/dev.tfplan"}),
+            ("deny", "Write", {"file_path": infra + "/prod.auto.tfvars", "content": ""}),
+            ("allow", "Read", {"file_path": infra + "/dev.tfvars.example"}),
+            ("allow", "Write", {"file_path": infra + "/backend.tf", "content": 'key = "terraform.tfstate"'}),
             ("allow", "Read", {"file_path": root + "/.env.example"}),
             ("allow", "Read", {"file_path": root + "/README.md"}),
             ("allow", "Write", {"file_path": root + "/docs.md", "content": "Copy .env.example to .env, then rm -rf build"}),

@@ -2,7 +2,7 @@
 
 These hooks run for everyone who opens this repo in Claude Code. They are switched on in
 `.claude/settings.json`, so there is nothing to install apart from `python3` and the repo's own dev
-tools (`.venv` or `node_modules`).
+tools (`.venv`, `node_modules`, `go` or `terraform`).
 
 **Before your first session:** start Claude Code in the root of the repo and accept the "trust this
 folder" question. Hooks do not run until you do, and they are not loaded when you start in a
@@ -12,7 +12,7 @@ subfolder.
 
 | When | Script | Effect |
 | --- | --- | --- |
-| Before every tool call | `security_guard.py` | **Blocks** reading or changing `.env` files, keys and credential stores, printing secrets, and deleting home, system or repo folders. **Asks you** before `rm -r`, database resets, `docker compose down -v`, force-push, `git reset --hard`, `--no-verify`, new packages, scripts from the internet, `sudo`, and changes to these hooks. |
+| Before every tool call | `security_guard.py` | **Blocks** reading or changing `.env` files, keys, credential stores and Terraform's state, plan and `.tfvars` files, printing secrets, and deleting home, system or repo folders. **Blocks** the `aws` CLI and every Terraform command but `version`, `fmt`, `validate`, `init -backend=false` and a `test` whose files only plan with mocked providers: a person runs the rest. **Asks you** before `rm -r`, database resets, `docker compose down -v`, force-push, `git reset --hard`, `--no-verify`, new packages, scripts from the internet, `sudo`, and changes to these hooks. |
 | Before a commit or a `gh` command that writes | `security_guard.py` | **Blocks** a text that names Claude as an author (`Co-Authored-By: Claude`, "Generated with Claude Code", a session link) and asks Claude to write it again without that line. `attribution` in `settings.json` already tells Claude Code not to add one. |
 | After every tool call | `security_guard.py` | Replaces secret values from nearby `.env` files, and well-known token formats, with `[REDACTED:NAME]` before Claude sees the output. |
 | When you send a prompt | `security_guard.py` | Stops the prompt if it contains a live secret. |
@@ -29,6 +29,8 @@ This is a guardrail, not an operating system sandbox.
   it prints, but not a value that was split up or encoded in an unusual way.
 - Claude Code does not let a hook change the output of a command that **failed**. If a secret shows
   up there, you get a warning: rotate that secret.
+- A command hidden in a Makefile, or a cloud library called from code (`boto3`), is not recognized. Keep
+  cloud logins off a development machine.
 - Short dev values such as `postgres` are not redacted.
 - Keep production secrets out of `.env` on a development machine.
 
