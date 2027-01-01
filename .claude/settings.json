@@ -51,7 +51,19 @@
       "Read(//**/credentials.json)",
       "Read(//**/secrets.json)",
       "Edit(//**/*.pem)",
-      "Edit(//**/*.key)"
+      "Edit(//**/*.key)",
+      "Read(//**/*.tfstate)",
+      "Read(//**/*.tfstate.*)",
+      "Read(//**/*.tfplan)",
+      "Read(//**/tfplan)",
+      "Read(//**/*.tfvars)",
+      "Read(//**/*.tfvars.json)",
+      "Edit(//**/*.tfstate)",
+      "Edit(//**/*.tfstate.*)",
+      "Edit(//**/*.tfplan)",
+      "Edit(//**/tfplan)",
+      "Edit(//**/*.tfvars)",
+      "Edit(//**/*.tfvars.json)"
     ]
   },
   "hooks": {
